@@ -138,3 +138,99 @@ The `â¯²` characters in the column headers are broken sort-arrow icons from a
 | Stage 8 → details | Which stage reads its 492.9 MiB of shuffle, and how long that stage took |
 | SQL / DataFrame tab | Physical plan of the `save_day` query: join type, `explode`, MERGE |
 | Notebook code | Full body of `save_day` and how it's called (loop over days?) |
+
+---
+
+# Stage 8 deep dive (stage details page + DAG)
+
+**Source:** `dag.pdf`, a printout of *Details for Stage 8 (Attempt 0)* from the historical Spark UI for cluster `1220-184918-uper9n6j`.
+
+## Raw metrics
+
+| Field | Value |
+|---|---|
+| Submitted | 2026/12/20 18:55:26 |
+| Duration | 1.2 min |
+| Total time across all tasks | 3.0 min |
+| Locality | Node local: 3 |
+| Input size / records | 195.6 MiB / 22,298,159 |
+| Shuffle write size / records | 492.9 MiB / 22,053,897 |
+| **Spill (memory)** | **2.5 GiB** |
+| **Spill (disk)** | **175.5 MiB** |
+| Associated job | 6 |
+
+### DAG
+
+```
+Scan parquet de_interview.practice.bronze_employees   (FileScanRDD [21] -> MapPartitionsRDD [22])
+        |
+WholeStageCodegen                                     (MapPartitionsRDD [23])
+        |
+SortAggregate        <- partial aggregation, sort-based (NOT HashAggregate)
+        |
+Exchange             <- shuffle write to the next stage (final aggregate)
+```
+
+### Per-task
+
+| Task | Duration | GC | Input size / records | Shuffle write / records | Spill (mem) | Spill (disk) |
+|---|---|---|---|---|---|---|
+| 26 (idx 0) | 1.2 min | 3 s | 77.2 MiB / 8,813,836 | 192 MiB / 8,726,145 | ~1.3 GiB | ~87.8 MiB |
+| 27 (idx 1) | 1.2 min | 3 s | 77.2 MiB / 8,813,221 | 192.1 MiB / 8,725,334 | ~1.3 GiB | ~87.7 MiB |
+| 28 (idx 2) | 43 s | 3 s | 41.1 MiB / 4,671,102 | 108.8 MiB / 4,602,418 | 0 | 0 |
+
+Shuffle read fetch wait time is 0 ms and remote reads are 0 B. That's expected: this stage only reads files and writes shuffle.
+
+## What this shows
+
+### 1. The stage is a near-useless partial aggregation over `bronze_employees`
+- **22.30 M rows go in and 22.05 M rows come out**, only about 1.1% fewer. The grouping key is almost unique per row. That pattern looks like **dedup**: `dropDuplicates([...])`, `distinct()`, or a `groupBy(id).agg(...)` on a near-unique key, run while promoting bronze → silver.
+- So the partial aggregation does all the work of sorting 22 M rows and barely reduces what gets shuffled. The real dedup happens in the next stage, which reads this stage's 492.9 MiB of shuffle.
+
+### 2. It uses `SortAggregate`, not `HashAggregate`, which is why it spills
+- Spark picks **SortAggregate** when the aggregation buffer holds types the hash aggregate can't update in place. The usual case is **string (or other variable-length) columns inside `first()` / `max()` / `min()`**. **`dropDuplicates(subset)` produces exactly this**: Spark rewrites it as `groupBy(subset).agg(first(every other column))`, so any string column among the rest forces SortAggregate.
+- SortAggregate must **sort every row in the partition** first. The two 8.8 M-row tasks didn't fit in execution memory, so each spilled ~1.3 GiB (in-memory size) / ~88 MiB (compressed on disk). The 4.7 M-row task fit and didn't spill.
+- The spill isn't catastrophic, since the cost per row is about the same (~8.2 µs/row for the big tasks vs ~9.2 µs/row for the small one). But it confirms that roughly 5 M rows per task is the most that fits in memory on this node.
+
+### 3. Parallelism is capped by the Parquet row groups, not by settings
+- Records per task: 8,813,836 + 8,813,221 + 4,671,102 = 22,298,159, exactly the input. The source is **3 Parquet row groups** (2 big ~77 MiB ones and 1 smaller ~41 MiB one).
+- Spark can't split a row group across tasks. So **lowering `spark.sql.files.maxPartitionBytes` will NOT help here**. The task count stays at 3 and one of the 4 cores stays idle.
+- Mild skew: the third task finishes in 43 s, so for the last ~30 s only 2 of 4 cores are working. Stage time 1.2 min vs 3.0 min of total task time = 3.0 / (1.2 × 4) ≈ **62% core utilization**.
+
+### 4. Why the shuffle is 2.5× the input
+- Records are about the same in and out (22.3 M → 22.05 M), so **rows aren't multiplying**. The growth is only a format difference: about **9.2 bytes/row** in compressed, columnar Parquet vs **~23.4 bytes/row** as compressed row-based shuffle data. The rows are narrow, with only a few columns.
+
+### 5. Timezone confirmed
+- Task launch time shows **2026-12-21 00:25:26**, and the stage was submitted at **2026-12-20 18:55:26**. That's exactly **+5:30**: the task tables and the Executors page use IST, and the stage headers use UTC. The cluster started at 18:53:14 UTC, and the driver was added at 18:53:20 UTC.
+
+## Corrections to the earlier Stages-tab hypotheses
+
+| Earlier guess | Now known |
+|---|---|
+| Stage 8 might be a MERGE join against the target | **No join.** It's a scan of `bronze_employees` plus a sort-based partial aggregate (dedup / groupBy). |
+| 2.5× shuffle might mean rows are multiplying | **No.** Record counts are about the same, and the growth is only columnar vs row format. |
+| Lower `maxPartitionBytes` to get more tasks | **Won't work**: there are only 3 row groups. The fix is upstream file layout, or a repartition. |
+
+## Recommendations (in order of value)
+
+1. **Look at the dedup/aggregation code in `save_day`.**
+   - If it's `dropDuplicates(["emp_id", ...])` and the duplicates are exact copies, use `dropDuplicates()` / `distinct()` over **all columns**. With no `first()` buffers, Spark can use **HashAggregate**: no full sort, much less spill.
+   - If you need "latest record per key", use `groupBy(key).agg(max(struct(ts, *cols)))` or a `row_number()` window. Then compare plans: check which one gives `HashAggregate` / `ObjectHashAggregate` or the cheaper sort.
+   - If the data is already unique by key (only ~1% duplicates here), consider deduping only the incremental/new slice, not the whole bronze table on every run.
+2. **Turn on Photon** for this job cluster. Photon's aggregation doesn't have the SortAggregate fallback and is usually several times faster on scan + aggregate + shuffle work like this.
+3. **Fix the source file layout** so the scan gives ≥ 4 (ideally 8) tasks:
+   - Write `bronze_employees` with smaller files/row groups (e.g. `OPTIMIZE` with a smaller target file size, or a smaller `parquet.block.size` when writing).
+   - Or `repartition(8, "emp_id")` right after the read. This adds a shuffle, but if the aggregation then partitions on the same key, Spark reuses it and the partial-aggregate shuffle disappears.
+   - At about 5 M rows per task or fewer, the spill also goes away (the 4.7 M-row task didn't spill).
+4. **Bigger node (more cores and memory)** if wall-clock time matters. Today the most this stage can use is 3 cores.
+
+**Expected impact:** this stage is ~1.2 min of wall-clock. Steps 1 + 3 would plausibly cut it to roughly 30–45 s, and Photon could cut it further. The next stage (final aggregation reading 492.9 MiB of shuffle) would benefit from the same changes.
+
+## Still needed to confirm
+
+| What | Why |
+|---|---|
+| Body of `save_day` (the aggregation / dedup line) | Confirm what triggers SortAggregate |
+| SQL / DataFrame tab → physical plan for job 6 | Aggregate functions, grouping keys, and whether there's a final `SortAggregate` after the Exchange |
+| The stage that reads stage 8's 492.9 MiB of shuffle | Its duration, spill, and skew (the final dedup) |
+| `DESCRIBE DETAIL de_interview.practice.bronze_employees` | Number of files and their sizes |
